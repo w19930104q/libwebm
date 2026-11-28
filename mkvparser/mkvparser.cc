@@ -6423,11 +6423,29 @@ long Cluster::Parse(long long& pos, long& len) const {
 
     Cluster* const this_ = const_cast<Cluster*>(this);
 
-    if (id == libwebm::kMkvBlockGroup)
-      return this_->ParseBlockGroup(size, pos, len);
+    if (id == libwebm::kMkvBlockGroup) {
+      const long parse_status = this_->ParseBlockGroup(size, pos, len);
+      if (parse_status < 0) {
+        if (parse_status == E_BUFFER_NOT_FULL)
+          return parse_status;
+        m_pos = block_stop;
+        pos = block_stop;
+        return E_BLOCK_FORMAT_INVALID;
+      }
+      return parse_status;
+    }
 
-    if (id == libwebm::kMkvSimpleBlock)
-      return this_->ParseSimpleBlock(size, pos, len);
+    if (id == libwebm::kMkvSimpleBlock) {
+      const long parse_status = this_->ParseSimpleBlock(size, pos, len);
+      if (parse_status < 0) {
+        if (parse_status == E_BUFFER_NOT_FULL)
+          return parse_status;
+        m_pos = block_stop;
+        pos = block_stop;
+        return E_BLOCK_FORMAT_INVALID;
+      }
+      return parse_status;
+    }
 
     pos += size;  // consume payload
     if (cluster_stop >= 0 && pos > cluster_stop)
@@ -7463,7 +7481,8 @@ const BlockEntry* Cluster::GetEntry(const Track* pTrack,
       long len;
 
       const long status = Parse(pos, len);
-      assert(status >= 0);
+      if (status == E_BLOCK_FORMAT_INVALID)
+        continue;  // bad block skipped, retry at advanced position
 
       if (status > 0)  // completely parsed, and no more entries
         return pResult;
