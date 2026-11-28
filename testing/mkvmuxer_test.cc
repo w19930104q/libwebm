@@ -369,9 +369,10 @@ TEST_F(MuxerTest, SimpleBlock) {
   EXPECT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber,
                                 2000000, false));
 
-  // Invalid Frame - Non monotonically increasing timestamp
-  EXPECT_FALSE(segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber,
-                                 1, false));
+  // Frame with non-monotonically increasing timestamp - now accepted;
+  // frames are sorted by timestamp before being written.
+  EXPECT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber,
+                                1, false));
 
   // Invalid Frame - Null pointer
   EXPECT_FALSE(segment_.AddFrame(NULL, 0, kVideoTrackNumber, 8000000, false));

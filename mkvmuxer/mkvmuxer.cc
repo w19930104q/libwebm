@@ -2701,8 +2701,12 @@ bool Cluster::Finalize(bool set_last_frame_duration, uint64_t duration) {
     }
   }
 
-  if (size_position_ == -1)
-    return false;
+  if (size_position_ == -1) {
+    // The cluster header was never written because no blocks were added.
+    // Write it now so the empty cluster can be finalized.
+    if (!WriteClusterHeader())
+      return false;
+  }
 
   if (writer_->Seekable()) {
     const int64_t pos = writer_->Position();
@@ -3620,10 +3624,6 @@ bool Segment::AddGenericFrame(const Frame* frame) {
   if (!CheckHeaderInfo())
     return false;
 
-  // Check for non-monotonically increasing timestamps.
-  if (frame->timestamp() < last_timestamp_)
-    return false;
-
   // Check if the track number is valid.
   if (!tracks_.GetTrackByNumber(frame->track_number()))
     return false;
@@ -3644,9 +3644,10 @@ bool Segment::AddGenericFrame(const Frame* frame) {
     }
   }
 
-  // If the segment has a video track hold onto audio frames to make sure the
+  // Hold onto audio frames (when video is present) to make sure the
   // audio that is associated with the start time of a video key-frame is
-  // muxed into the same cluster.
+  // muxed into the same cluster. All other frames are also queued so they
+  // can be sorted by timestamp before being written to the cluster.
   if (has_video_ && tracks_.TrackIsAudio(frame->track_number()) &&
       !force_new_cluster_) {
     Frame* const new_frame = new (std::nothrow) Frame();
@@ -3670,46 +3671,27 @@ bool Segment::AddGenericFrame(const Frame* frame) {
   if (cluster_list_size_ < 1)
     return false;
 
-  Cluster* const cluster = cluster_list_[cluster_list_size_ - 1];
-  if (!cluster)
+  Frame* const new_frame = new (std::nothrow) Frame();
+  if (!new_frame || !new_frame->CopyFrom(*frame)) {
+    delete new_frame;
     return false;
+  }
 
-  // If the Frame is not a SimpleBlock, then set the reference_block_timestamp
-  // if it is not set already.
-  bool frame_created = false;
   if (!frame->CanBeSimpleBlock() && !frame->is_key() &&
       !frame->reference_block_timestamp_set()) {
-    Frame* const new_frame = new (std::nothrow) Frame();
-    if (!new_frame || !new_frame->CopyFrom(*frame)) {
-      delete new_frame;
-      return false;
-    }
     new_frame->set_reference_block_timestamp(
         last_track_timestamp_[frame->track_number() - 1]);
-    frame = new_frame;
-    frame_created = true;
   }
 
-  if (!cluster->AddFrame(frame))
+  if (!QueueFrame(new_frame)) {
+    delete new_frame;
     return false;
-
-  if (new_cuepoint_ && cues_track_ == frame->track_number()) {
-    // Only add a cue point at the start of a cluster if the frame is a
-    // keyframe.
-    if (frame->is_key() && !AddCuePoint(frame->timestamp(), cues_track_)) {
-      return false;
-    } else {
-      new_cuepoint_ = false;
-    }
   }
 
-  last_timestamp_ = frame->timestamp();
-  last_track_timestamp_[frame->track_number() - 1] = frame->timestamp();
-  last_block_duration_ = frame->duration();
+  if (frame->timestamp() > last_timestamp_)
+    last_timestamp_ = frame->timestamp();
   track_frames_written_[frame->track_number() - 1]++;
 
-  if (frame_created)
-    delete frame;
   return true;
 }
 
@@ -3914,11 +3896,11 @@ int Segment::TestFrame(uint64_t track_number, uint64_t frame_timestamp_ns,
 
   // For completeness we test for the case when the frame's timecode
   // is less than the cluster's timecode.  Although in principle that
-  // is allowed, this muxer doesn't actually write clusters like that,
-  // so this indicates a bug somewhere in our algorithm.
+  // is allowed, this can happen when frames arrive out of order.
+  // Create a new cluster to accommodate the earlier timecode.
 
-  if (frame_timecode < last_cluster_timecode)  // should never happen
-    return -1;
+  if (frame_timecode < last_cluster_timecode)
+    return 1;
 
   // If the frame has a timestamp significantly larger than the last
   // cluster (in Matroska, cluster-relative timestamps are serialized
@@ -4049,11 +4031,6 @@ bool Segment::DoNewClusterProcessing(uint64_t track_number,
 
     // A non-zero result means create a new cluster.
     if (result > 0 && !MakeNewCluster(frame_timestamp_ns))
-      return false;
-
-    // Write queued (audio) frames.
-    const int frame_count = WriteFramesAll();
-    if (frame_count < 0)  // error
       return false;
 
     // Write the current frame to the current cluster (if TestFrame
@@ -4201,12 +4178,28 @@ int Segment::WriteFramesAll() {
   if (!cluster)
     return -1;
 
+  // Sort frames by timestamp so they are written in chronological order.
+  std::sort(frames_, frames_ + frames_size_,
+            [](const Frame* a, const Frame* b) {
+              return a->timestamp() < b->timestamp();
+            });
+
+  // Per-track last written timestamps for computing reference blocks.
+  uint64_t written_timestamp[kMaxTrackNumber] = {};
+
   for (int32_t i = 0; i < frames_size_; ++i) {
     Frame*& frame = frames_[i];
     // TODO(jzern/vigneshv): using Segment::AddGenericFrame here would limit the
     // places where |doc_type_version_| needs to be updated.
     if (frame->discard_padding() != 0)
       doc_type_version_ = 4;
+
+    if (!frame->CanBeSimpleBlock() && !frame->is_key() &&
+        !frame->reference_block_timestamp_set()) {
+      frame->set_reference_block_timestamp(
+          written_timestamp[frame->track_number() - 1]);
+    }
+
     if (!cluster->AddFrame(frame)) {
       delete frame;
       continue;
@@ -4227,6 +4220,8 @@ int Segment::WriteFramesAll() {
       last_timestamp_ = frame->timestamp();
       last_track_timestamp_[frame->track_number() - 1] = frame->timestamp();
     }
+
+    written_timestamp[frame->track_number() - 1] = frame->timestamp();
 
     delete frame;
     frame = NULL;
@@ -4250,45 +4245,61 @@ bool Segment::WriteFramesLessThan(uint64_t timestamp) {
     if (!cluster)
       return false;
 
+    // Sort frames by timestamp so they are written in chronological order.
+    std::sort(frames_, frames_ + frames_size_,
+              [](const Frame* a, const Frame* b) {
+                return a->timestamp() < b->timestamp();
+              });
+
+    // Per-track last written timestamps for computing reference blocks.
+    uint64_t written_timestamp[kMaxTrackNumber] = {};
+
     int32_t shift_left = 0;
 
-    // TODO(fgalligan): Change this to use the durations of frames instead of
-    // the next frame's start time if the duration is accurate.
-    for (int32_t i = 1; i < frames_size_; ++i) {
-      const Frame* const frame_curr = frames_[i];
+    for (int32_t i = 0; i < frames_size_; ++i) {
+      Frame* const frame_curr = frames_[i];
 
       if (frame_curr->timestamp() > timestamp)
         break;
 
-      const Frame* const frame_prev = frames_[i - 1];
-      if (frame_prev->discard_padding() != 0)
+      if (frame_curr->discard_padding() != 0)
         doc_type_version_ = 4;
-      if (!cluster->AddFrame(frame_prev)) {
-        delete frame_prev;
+
+      if (!frame_curr->CanBeSimpleBlock() && !frame_curr->is_key() &&
+          !frame_curr->reference_block_timestamp_set()) {
+        frame_curr->set_reference_block_timestamp(
+            written_timestamp[frame_curr->track_number() - 1]);
+      }
+
+      if (!cluster->AddFrame(frame_curr)) {
+        delete frame_curr;
         ++shift_left;
         continue;
       }
 
-      if (new_cuepoint_ && cues_track_ == frame_prev->track_number()) {
-        if (!AddCuePoint(frame_prev->timestamp(), cues_track_)) {
-          delete frame_prev;
+      if (new_cuepoint_ && cues_track_ == frame_curr->track_number()) {
+        if (!AddCuePoint(frame_curr->timestamp(), cues_track_)) {
+          delete frame_curr;
           ++shift_left;
           continue;
         }
       }
 
       ++shift_left;
-      if (frame_prev->timestamp() > last_timestamp_) {
-        last_timestamp_ = frame_prev->timestamp();
-        last_track_timestamp_[frame_prev->track_number() - 1] =
-            frame_prev->timestamp();
+      if (frame_curr->timestamp() > last_timestamp_) {
+        last_timestamp_ = frame_curr->timestamp();
+        last_track_timestamp_[frame_curr->track_number() - 1] =
+            frame_curr->timestamp();
       }
 
-      delete frame_prev;
+      written_timestamp[frame_curr->track_number() - 1] =
+          frame_curr->timestamp();
+
+      delete frame_curr;
     }
 
     if (shift_left > 0) {
-      if (shift_left >= frames_size_)
+      if (shift_left > frames_size_)
         return false;
 
       const int32_t new_frames_size = frames_size_ - shift_left;
