@@ -38,6 +38,7 @@ class VpxPes2Ts : public PacketReceiverInterface {
   FilePtr output_file_;
   std::unique_ptr<Webm2Pes> pes_converter_;
   PacketDataBuffer ts_buffer_;
+  std::uint8_t continuity_counter_ = 0;
 };
 
 }  // namespace libwebm

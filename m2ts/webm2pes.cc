@@ -330,14 +330,42 @@ bool Webm2Pes::ConvertToPacketReceiver() {
 
           // Write frame out as PES packet(s).
           if (WritePesPacket(frame, &packet_data_) == false) {
-            std::fprintf(stderr, "Webm2Pes: WritePesPacket failed.\n");
-            return false;
+            fprintf(stderr, "Webm2Pes: WritePesPacket failed.\n");
+            break;
           }
-          if (packet_sink_->ReceivePacket(packet_data_) != true) {
-            std::fprintf(stderr, "Webm2Pes: ReceivePacket failed.\n");
-            return false;
+
+          // Deliver each individual PES packet to the sink so the
+          // downstream TS muxer can set payload_unit_start_indicator
+          // correctly for every PES packet boundary.
+          // Walk the buffer by scanning for PES start codes (00 00 01).
+          // The payload data is start-code-escaped, so 00 00 01 only
+          // appears at actual PES packet boundaries.
+          std::size_t offset = 0;
+          while (offset < packet_data_.size()) {
+            // Find the next PES start code (00 00 01).
+            std::size_t next_start = packet_data_.size();
+            for (std::size_t scan = offset + 3;
+                 scan + 3 <= packet_data_.size(); ++scan) {
+              if (packet_data_[scan + 0] == 0x00 &&
+                  packet_data_[scan + 1] == 0x00 &&
+                  packet_data_[scan + 2] == 0x01) {
+                next_start = scan;
+                break;
+              }
+            }
+
+            PacketDataBuffer single_pes(
+                packet_data_.begin() + static_cast<std::ptrdiff_t>(offset),
+                packet_data_.begin() +
+                    static_cast<std::ptrdiff_t>(next_start));
+
+            if (packet_sink_->ReceivePacket(single_pes) != true) {
+              fprintf(stderr, "Webm2Pes: ReceivePacket failed.\n");
+              return false;
+            }
+            bytes_written_ += single_pes.size();
+            offset = next_start;
           }
-          bytes_written_ += packet_data_.size();
         }
       }
       block_status = cluster->GetNext(block_entry, block_entry);

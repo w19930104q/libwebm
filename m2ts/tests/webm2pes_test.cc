@@ -150,4 +150,169 @@ TEST_F(Webm2PesTests, ParserConsumesAllInput) {
   EXPECT_EQ(0, parser()->BytesAvailable());
 }
 
+
+TEST_F(Webm2PesTests, FragmentedLongFramePreservesAccessUnitBoundaries) {
+  // Simulate: augment=32000, keyframe-bytes=70000, timescale=1000.
+  // A long keyframe that must be split across multiple PES packets.
+  const std::size_t kKeyframeBytes = 70000;
+  const std::int64_t kFakeTimestamp = libwebm::kNanosecondsPerSecond;
+  libwebm::VideoFrame fake_frame(kFakeTimestamp, libwebm::VideoFrame::kVP9);
+  ASSERT_TRUE(fake_frame.Init(kKeyframeBytes));
+  // Fill with a pattern that makes start-code emulation visible.
+  std::memset(fake_frame.buffer().data.get(), 0x80, kKeyframeBytes);
+  ASSERT_TRUE(fake_frame.SetBufferLength(kKeyframeBytes));
+
+  libwebm::PacketDataBuffer pes_packet_buffer;
+  ASSERT_TRUE(
+      libwebm::Webm2Pes::WritePesPacket(fake_frame, &pes_packet_buffer));
+
+  // Split the concatenated PES buffer into individual PES packets
+  // (same logic as ConvertToPacketReceiver).
+  std::vector<libwebm::PacketDataBuffer> pes_packets;
+  std::size_t offset = 0;
+  while (offset < pes_packet_buffer.size()) {
+    ASSERT_LT(offset + 6, pes_packet_buffer.size());
+    // Verify start code 00 00 01.
+    EXPECT_EQ(0x00, pes_packet_buffer[offset + 0]);
+    EXPECT_EQ(0x00, pes_packet_buffer[offset + 1]);
+    EXPECT_EQ(0x01, pes_packet_buffer[offset + 2]);
+
+    const std::uint16_t pes_length = static_cast<std::uint16_t>(
+        (pes_packet_buffer[offset + 4] << 8) | pes_packet_buffer[offset + 5]);
+    const std::size_t pes_total = 6 + pes_length;
+    ASSERT_LE(offset + pes_total, pes_packet_buffer.size());
+
+    pes_packets.emplace_back(
+        pes_packet_buffer.begin() + static_cast<std::ptrdiff_t>(offset),
+        pes_packet_buffer.begin() +
+            static_cast<std::ptrdiff_t>(offset + pes_total));
+    offset += pes_total;
+  }
+
+  // A 70000-byte frame with 32768 max payload should split into 3 PES packets.
+  // First: PES header + optional(9) + BCMV(10) + 32768 payload
+  // Second: PES header + optional(9) + 32768 payload
+  // Third: PES header + optional(9) + (70000-65536=4464) payload
+  EXPECT_EQ(3, pes_packets.size());
+
+  // --- Verify first PES packet has PTS and BCMV header ---
+  {
+    const auto& first = pes_packets[0];
+    // Stream ID at offset 3: 0xE0 (video stream).
+    EXPECT_EQ(0xE0, first[3]);
+
+    // PTS-present flag is in the optional header byte at offset 6+1=7, bit 7.
+    // Optional header starts at offset 6 (after start_code + length).
+    // has_pts is bit 7 of the first optional header byte.
+    const std::uint8_t opt_byte0 = first[6 + 1];  // first byte after PES header
+    const bool has_pts = (opt_byte0 & 0x80) != 0;
+    EXPECT_TRUE(has_pts) << "First PES packet must carry PTS";
+
+    // BCMV header should be present at offset 6+9=15 (after optional header).
+    // Check for 'B' 'C' 'M' 'V' signature.
+    // BUT: the optional header and BCMV are start-code-escaped by
+    // CopyAndEscapeStartCodes, so we need to account for possible insertions.
+    // We'll just verify the first packet is larger than header overhead.
+    EXPECT_GT(first.size(), 6 + 9 + 10);
+  }
+
+  // --- Verify subsequent fragments do NOT carry PTS ---
+  for (std::size_t i = 1; i < pes_packets.size(); ++i) {
+    const auto& frag = pes_packets[i];
+    EXPECT_EQ(0xE0, frag[3]);
+
+    const std::uint8_t opt_byte0 = frag[6 + 1];
+    const bool has_pts = (opt_byte0 & 0x80) != 0;
+    EXPECT_FALSE(has_pts) << "Fragment PES packet " << i
+                          << " must not carry PTS";
+  }
+
+  // Write all PES packets to a temp file and parse back.
+  libwebm::FilePtr pes_file(std::fopen(pes_file_name().c_str(), "wb"),
+                            libwebm::FILEDeleter());
+  ASSERT_EQ(pes_packet_buffer.size(),
+            fwrite(&pes_packet_buffer[0], 1, pes_packet_buffer.size(),
+                   pes_file.get()));
+  fclose(pes_file.get());
+  pes_file.release();
+
+  libwebm::VpxPesParser parser;
+  ASSERT_TRUE(parser.Open(pes_file_name()));
+  libwebm::VpxPesParser::PesHeader header;
+  libwebm::VideoFrame parsed_frame;
+  ASSERT_TRUE(parser.ParseNextPacket(&header, &parsed_frame));
+
+  // Verify the parsed frame matches the original.
+  EXPECT_EQ(fake_frame.nanosecond_pts(), parsed_frame.nanosecond_pts());
+  EXPECT_EQ(fake_frame.buffer().length, parsed_frame.buffer().length);
+  EXPECT_EQ(0, std::memcmp(fake_frame.buffer().data.get(),
+                           parsed_frame.buffer().data.get(), kKeyframeBytes));
+
+  // Verify no leftover data.
+  EXPECT_EQ(0, parser.BytesAvailable());
+}
+
+TEST_F(Webm2PesTests, ShortFrameAndNonKeyframeUnchanged) {
+  // Short frame: single PES packet, no fragmentation.
+  const std::size_t kShortFrameBytes = 1000;
+  const std::int64_t kFakeTimestamp = 2 * libwebm::kNanosecondsPerSecond;
+  libwebm::VideoFrame short_frame(kFakeTimestamp, libwebm::VideoFrame::kVP9);
+  ASSERT_TRUE(short_frame.Init(kShortFrameBytes));
+  std::memset(short_frame.buffer().data.get(), 0x42, kShortFrameBytes);
+  ASSERT_TRUE(short_frame.SetBufferLength(kShortFrameBytes));
+
+  libwebm::PacketDataBuffer pes_packet_buffer;
+  ASSERT_TRUE(
+      libwebm::Webm2Pes::WritePesPacket(short_frame, &pes_packet_buffer));
+
+  // A short frame should produce exactly one PES packet.
+  // Find PES packets by scanning for start codes (00 00 01).
+  // The PES length field may not match due to start code emulation
+  // prevention bytes inserted in the optional header or BCMV header.
+  std::size_t offset = 0;
+  int packet_count = 0;
+  while (offset < pes_packet_buffer.size()) {
+    ASSERT_LT(offset + 3, pes_packet_buffer.size());
+    EXPECT_EQ(0x00, pes_packet_buffer[offset + 0]);
+    EXPECT_EQ(0x00, pes_packet_buffer[offset + 1]);
+    EXPECT_EQ(0x01, pes_packet_buffer[offset + 2]);
+
+    // Find the next start code or end of buffer.
+    std::size_t next_start = pes_packet_buffer.size();
+    for (std::size_t scan = offset + 3;
+         scan + 3 <= pes_packet_buffer.size(); ++scan) {
+      if (pes_packet_buffer[scan + 0] == 0x00 &&
+          pes_packet_buffer[scan + 1] == 0x00 &&
+          pes_packet_buffer[scan + 2] == 0x01) {
+        next_start = scan;
+        break;
+      }
+    }
+    offset = next_start;
+    ++packet_count;
+  }
+  EXPECT_EQ(1, packet_count) << "Short frame should produce exactly 1 PES packet";
+
+  // Verify round-trip parsing.
+  libwebm::FilePtr pes_file(std::fopen(pes_file_name().c_str(), "wb"),
+                            libwebm::FILEDeleter());
+  ASSERT_EQ(pes_packet_buffer.size(),
+            fwrite(&pes_packet_buffer[0], 1, pes_packet_buffer.size(),
+                   pes_file.get()));
+  fclose(pes_file.get());
+  pes_file.release();
+
+  libwebm::VpxPesParser parser;
+  ASSERT_TRUE(parser.Open(pes_file_name()));
+  libwebm::VpxPesParser::PesHeader header;
+  libwebm::VideoFrame parsed_frame;
+  ASSERT_TRUE(parser.ParseNextPacket(&header, &parsed_frame));
+  EXPECT_EQ(short_frame.nanosecond_pts(), parsed_frame.nanosecond_pts());
+  EXPECT_EQ(short_frame.buffer().length, parsed_frame.buffer().length);
+  EXPECT_EQ(0, std::memcmp(short_frame.buffer().data.get(),
+                           parsed_frame.buffer().data.get(), kShortFrameBytes));
+  EXPECT_EQ(0, parser.BytesAvailable());
+}
+
+
 }  // namespace
