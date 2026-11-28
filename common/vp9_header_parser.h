@@ -47,6 +47,10 @@ class Vp9HeaderParser {
         refresh_frame_flags_(0),
         width_(0),
         height_(0),
+       display_width_(0),
+       display_height_(0),
+       display_pic_width_(0),
+       display_pic_height_(0),
         row_tiles_(0),
         column_tiles_(0),
         frame_parallel_mode_(0) {}
@@ -70,6 +74,7 @@ class Vp9HeaderParser {
   int row_tiles() const { return row_tiles_; }
   int column_tiles() const { return column_tiles_; }
   int frame_parallel_mode() const { return frame_parallel_mode_; }
+  int show_existing_frame() const { return show_existing_frame_; }
 
  private:
   // Set the compressed VP9 frame.
@@ -119,6 +124,8 @@ class Vp9HeaderParser {
   int height_;
   int display_width_;
   int display_height_;
+  int display_pic_width_;
+  int display_pic_height_;
   int row_tiles_;
   int column_tiles_;
   int frame_parallel_mode_;

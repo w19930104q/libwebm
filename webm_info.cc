@@ -724,6 +724,7 @@ void PrintVP9Info(const uint8_t* data, int size, FILE* o, int64_t time_ns,
     const int version = parser->profile();
     const int key = parser->key();
     const int altref_frame = parser->altref();
+    const int show_existing_frame = parser->show_existing_frame();
     const int error_resilient_mode = parser->error_resilient_mode();
     const int row_tiles = parser->row_tiles();
     const int column_tiles = parser->column_tiles();
@@ -759,6 +760,15 @@ void PrintVP9Info(const uint8_t* data, int size, FILE* o, int64_t time_ns,
     fprintf(o, " key:%d v:%d altref:%d errm:%d rt:%d ct:%d fpm:%d", key,
             version, altref_frame, error_resilient_mode, row_tiles,
             column_tiles, frame_parallel_mode);
+    fprintf(o, " se:%d", show_existing_frame);
+    if (!key && !altref_frame && parser->width() > 0) {
+      fprintf(o, " w:%d h:%d", parser->width(), parser->height());
+      if (parser->display_width() != parser->width() ||
+          parser->display_height() != parser->height()) {
+        fprintf(o, " dw:%d dh:%d", parser->display_width(),
+                parser->display_height());
+      }
+    }
 
     if (key) {
       if (size > 4) {

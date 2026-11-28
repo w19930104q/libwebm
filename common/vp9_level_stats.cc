@@ -43,10 +43,6 @@ void Vp9LevelStats::AddFrame(const Vp9HeaderParser& parser, int64_t time_ns) {
   const int height = parser.height();
   const int64_t luma_picture_size = width * height;
   const int64_t luma_picture_breadth = (width > height) ? width : height;
-  if (luma_picture_size > max_luma_picture_size_)
-    max_luma_picture_size_ = luma_picture_size;
-  if (luma_picture_breadth > max_luma_picture_breadth_)
-    max_luma_picture_breadth_ = luma_picture_breadth;
 
   total_compressed_size_ += parser.frame_size();
 
@@ -96,6 +92,10 @@ void Vp9LevelStats::AddFrame(const Vp9HeaderParser& parser, int64_t time_ns) {
   } else {
     ++frames_since_last_altref;
     ++displayed_frames;
+    if (luma_picture_size > max_luma_picture_size_)
+      max_luma_picture_size_ = luma_picture_size;
+    if (luma_picture_breadth > max_luma_picture_breadth_)
+      max_luma_picture_breadth_ = luma_picture_breadth;
     // TODO(fgalligan): Add support for other color formats. Currently assuming
     // 420.
     total_uncompressed_bits_ +=

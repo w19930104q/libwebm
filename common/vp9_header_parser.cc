@@ -50,8 +50,13 @@ bool Vp9HeaderParser::ParseUncompressedHeader(const uint8_t* frame,
 
   // TODO(fgalligan): Decide how to handle show existing frames.
   show_existing_frame_ = ReadBit();
-  if (show_existing_frame_)
+  if (show_existing_frame_) {
+    width_ = display_pic_width_;
+    height_ = display_pic_height_;
+    display_width_ = display_pic_width_;
+    display_height_ = display_pic_height_;
     return true;
+  }
 
   key_ = !ReadBit();
   altref_ = !ReadBit();
@@ -66,6 +71,8 @@ bool Vp9HeaderParser::ParseUncompressedHeader(const uint8_t* frame,
     ParseFrameResolution();
     ParseFrameParallelMode();
     ParseTileInfo();
+    display_pic_width_ = width_;
+    display_pic_height_ = height_;
   } else {
     intra_only_ = altref_ ? ReadBit() : 0;
     reset_frame_context_ = error_resilient_mode_ ? 0 : VpxReadLiteral(2);
@@ -90,6 +97,8 @@ bool Vp9HeaderParser::ParseUncompressedHeader(const uint8_t* frame,
 
       refresh_frame_flags_ = VpxReadLiteral(kRefFrames);
       ParseFrameResolution();
+      display_pic_width_ = width_;
+      display_pic_height_ = height_;
     } else {
       refresh_frame_flags_ = VpxReadLiteral(kRefFrames);
       for (int i = 0; i < kRefsPerFrame; ++i) {
@@ -109,6 +118,10 @@ bool Vp9HeaderParser::ParseUncompressedHeader(const uint8_t* frame,
 
       if (!found)
         ParseFrameResolution();
+      if (!altref_) {
+        display_pic_width_ = width_;
+        display_pic_height_ = height_;
+      }
     }
   }
   return true;
