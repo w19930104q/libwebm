@@ -32,6 +32,7 @@ typedef std::unique_ptr<mkvparser::Segment> segment_ptr_t;
 struct MetadataInfo {
   enum Type { kSubtitles, kCaptions, kDescriptions, kMetadata, kChapters } type;
   FILE* file;
+  std::string name;
 };
 
 // We use a map, indexed by track number, to collect information about
@@ -163,6 +164,8 @@ void BuildMap(const mkvparser::Segment* segment, metadata_map_t* metadata_map);
 // and open a file handle that designates the out-of-band file.
 // Returns false if we were unable to open an output file for a track.
 bool OpenFiles(metadata_map_t* metadata_map, const char* filename);
+
+void CloseAndRemoveFiles(metadata_map_t* metadata_map);
 
 // Close the file handle for each track in the cache.
 void CloseFiles(metadata_map_t* metadata_map);
@@ -495,9 +498,22 @@ bool vttdemux::OpenFiles(metadata_map_t* metadata_map, const char* filename) {
 
     info.file = fopen(name.c_str(), "wb");
     const bool success = (info.file != NULL);
+    info.name = name;
 
     if (!success) {
       printf("unable to open output file %s\n", name.c_str());
+
+      // Close and remove any files that were opened before this failure.
+      for (iter_t k = ii; k != i; ++k) {
+        MetadataInfo& prev = k->second;
+        if (prev.file) {
+          fclose(prev.file);
+          prev.file = NULL;
+        }
+        if (!prev.name.empty()) {
+          remove(prev.name.c_str());
+        }
+      }
       return false;
     }
   }
@@ -527,6 +543,30 @@ void vttdemux::CloseFiles(metadata_map_t* metadata_map) {
       fclose(info.file);
       info.file = NULL;
     }
+  }
+}
+
+void vttdemux::CloseAndRemoveFiles(metadata_map_t* metadata_map) {
+  if (metadata_map == NULL)
+    return;
+
+  metadata_map_t& m = *metadata_map;
+
+  typedef metadata_map_t::iterator iter_t;
+
+  iter_t i = m.begin();
+  const iter_t j = m.end();
+
+  while (i != j) {
+    metadata_map_t::value_type& v = *i++;
+    MetadataInfo& info = v.second;
+
+    if (info.file != NULL) {
+      fclose(info.file);
+      info.file = NULL;
+    }
+    if (!info.name.empty())
+      remove(info.name.c_str());
   }
 }
 
@@ -994,7 +1034,7 @@ int main(int argc, const char* argv[]) {
   }
 
   if (!WriteFiles(metadata_map, segment_ptr.get())) {
-    CloseFiles(&metadata_map);  // might as well flush what we do have
+    CloseAndRemoveFiles(&metadata_map);
     return EXIT_FAILURE;
   }
 
