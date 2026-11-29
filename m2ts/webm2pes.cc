@@ -499,13 +499,14 @@ bool Webm2Pes::WritePesPacket(const VideoFrame& frame,
 
     std::size_t bytes_copied = bytes_to_copy;
     while (extra_bytes) {
-      // Write PES packets for the remaining data, but omit the PTS and BCMV
-      // header.
+      // Write PES packets for the remaining data. Include PTS (same as the
+      // first fragment) so every PES packet of an access unit carries its
+      // timestamp; omit the BCMV header.
       const std::size_t extra_bytes_to_copy =
           std::min(kMaxPayloadSize, extra_bytes);
       extra_bytes -= extra_bytes_to_copy;
       header.packet_length = extra_bytes_to_copy;
-      if (header.Write(false, packet_data) != true) {
+      if (header.Write(true, packet_data) != true) {
         fprintf(stderr, "Webm2pes: fragment write failed.\n");
         return false;
       }
