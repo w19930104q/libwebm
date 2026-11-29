@@ -4744,7 +4744,9 @@ long Track::GetNext(const BlockEntry* pCurrEntry,
 
   long status = pCluster->GetNext(pCurrEntry, pNextEntry);
 
-  if (status < 0)  // error
+  if (status == E_BLOCK_FORMAT_INVALID) {
+    // Bad block was skipped; pNextEntry is valid. Check track below.
+  } else if (status < 0)  // fatal error
     return status;
 
   for (int i = 0;;) {
@@ -4753,13 +4755,15 @@ long Track::GetNext(const BlockEntry* pCurrEntry,
       assert(pNextBlock);
 
       if (pNextBlock->GetTrackNumber() == m_info.number)
-        return 0;
+        return (status == E_BLOCK_FORMAT_INVALID) ? E_BLOCK_FORMAT_INVALID : 0;
 
       pCurrEntry = pNextEntry;
 
       status = pCluster->GetNext(pCurrEntry, pNextEntry);
 
-      if (status < 0)  // error
+      if (status == E_BLOCK_FORMAT_INVALID) {
+        // Bad block skipped; pNextEntry valid. Continue checking track.
+      } else if (status < 0)  // fatal error
         return status;
     }
 
@@ -6309,6 +6313,8 @@ long Cluster::Parse(long long& pos, long& len) const {
 
   pos = m_pos;
 
+  bool bad_block_skipped = false;
+
   for (;;) {
     if ((cluster_stop >= 0) && (pos >= cluster_stop))
       break;
@@ -6423,11 +6429,27 @@ long Cluster::Parse(long long& pos, long& len) const {
 
     Cluster* const this_ = const_cast<Cluster*>(this);
 
-    if (id == libwebm::kMkvBlockGroup)
-      return this_->ParseBlockGroup(size, pos, len);
+    if (id == libwebm::kMkvBlockGroup) {
+      const long parse_status = this_->ParseBlockGroup(size, pos, len);
+      if (parse_status < 0) {
+        // Bad block: m_pos was advanced past it by ParseBlockGroup.
+        pos = m_pos;
+        bad_block_skipped = true;
+        continue;
+      }
+      return bad_block_skipped ? E_BLOCK_FORMAT_INVALID : 0;
+    }
 
-    if (id == libwebm::kMkvSimpleBlock)
-      return this_->ParseSimpleBlock(size, pos, len);
+    if (id == libwebm::kMkvSimpleBlock) {
+      const long parse_status = this_->ParseSimpleBlock(size, pos, len);
+      if (parse_status < 0) {
+        // Bad block: m_pos was advanced past it by ParseSimpleBlock.
+        pos = m_pos;
+        bad_block_skipped = true;
+        continue;
+      }
+      return bad_block_skipped ? E_BLOCK_FORMAT_INVALID : 0;
+    }
 
     pos += size;  // consume payload
     if (cluster_stop >= 0 && pos > cluster_stop)
@@ -6560,8 +6582,10 @@ long Cluster::ParseSimpleBlock(long long block_size, long long& pos,
   status = CreateBlock(libwebm::kMkvSimpleBlock, block_start, block_size,
                        0);  // DiscardPadding
 
-  if (status != 0)
+  if (status != 0) {
+    m_pos = block_stop;
     return status;
+  }
 
   m_pos = block_stop;
 
@@ -6769,8 +6793,10 @@ long Cluster::ParseBlockGroup(long long payload_size, long long& pos,
 
   status = CreateBlock(libwebm::kMkvBlockGroup, payload_start, payload_size,
                        discard_padding);
-  if (status != 0)
+  if (status != 0) {
+    m_pos = payload_stop;
     return status;
+  }
 
   m_pos = payload_stop;
 
@@ -7356,7 +7382,16 @@ long Cluster::GetFirst(const BlockEntry*& pFirst) const {
 
     const long status = Parse(pos, len);
 
-    if (status < 0) {  // error
+    if (status == E_BLOCK_FORMAT_INVALID) {
+      // Bad block was skipped; a valid first entry is available.
+      assert(m_entries);
+      assert(m_entries_count > 0);
+      pFirst = m_entries[0];
+      assert(pFirst);
+      return E_BLOCK_FORMAT_INVALID;
+    }
+
+    if (status < 0) {  // fatal error
       pFirst = NULL;
       return status;
     }
@@ -7382,7 +7417,12 @@ long Cluster::GetLast(const BlockEntry*& pLast) const {
 
     const long status = Parse(pos, len);
 
-    if (status < 0) {  // error
+    if (status == E_BLOCK_FORMAT_INVALID) {
+      // Bad block was skipped; continue parsing.
+      continue;
+    }
+
+    if (status < 0) {  // fatal error
       pLast = NULL;
       return status;
     }
@@ -7422,6 +7462,16 @@ long Cluster::GetNext(const BlockEntry* pCurr, const BlockEntry*& pNext) const {
     long len;
 
     const long status = Parse(pos, len);
+
+    if (status == E_BLOCK_FORMAT_INVALID) {
+      // Bad block was skipped; a valid next entry is available.
+      assert(m_entries);
+      assert(m_entries_count > 0);
+      assert(idx < size_t(m_entries_count));
+      pNext = m_entries[idx];
+      assert(pNext);
+      return E_BLOCK_FORMAT_INVALID;
+    }
 
     if (status < 0) {  // error
       pNext = NULL;
@@ -7463,13 +7513,14 @@ const BlockEntry* Cluster::GetEntry(const Track* pTrack,
       long len;
 
       const long status = Parse(pos, len);
-      assert(status >= 0);
 
-      if (status > 0)  // completely parsed, and no more entries
+      if (status == E_BLOCK_FORMAT_INVALID) {
+        // Bad block was skipped; a valid entry is available. Continue search.
+      } else if (status > 0) {  // completely parsed, and no more entries
         return pResult;
-
-      if (status < 0)  // should never happen
+      } else if (status < 0) {  // fatal error, should never happen
         return 0;
+      }
 
       assert(m_entries);
       assert(index < m_entries_count);
@@ -7523,7 +7574,12 @@ const BlockEntry* Cluster::GetEntry(const CuePoint& cp,
 
       const long status = Parse(pos, len);
 
-      if (status < 0)  // TODO: can this happen?
+      if (status == E_BLOCK_FORMAT_INVALID) {
+        // Bad block skipped; continue seeking.
+        continue;
+      }
+
+      if (status < 0)  // fatal error
         return NULL;
 
       if (status > 0)  // nothing remains to be parsed
@@ -7552,7 +7608,12 @@ const BlockEntry* Cluster::GetEntry(const CuePoint& cp,
 
       const long status = Parse(pos, len);
 
-      if (status < 0)  // TODO: can this happen?
+      if (status == E_BLOCK_FORMAT_INVALID) {
+        // Bad block skipped; continue seeking.
+        continue;
+      }
+
+      if (status < 0)  // fatal error
         return NULL;
 
       if (status > 0)  // nothing remains to be parsed
