@@ -19,7 +19,9 @@ bool Vp9HeaderParser::SetFrame(const uint8_t* frame, size_t length) {
   frame_size_ = length;
   bit_offset_ = 0;
   profile_ = -1;
+  show_frame_ = 0;
   show_existing_frame_ = 0;
+  frame_to_show_map_idx_ = 0;
   key_ = 0;
   altref_ = 0;
   error_resilient_mode_ = 0;
@@ -50,11 +52,14 @@ bool Vp9HeaderParser::ParseUncompressedHeader(const uint8_t* frame,
 
   // TODO(fgalligan): Decide how to handle show existing frames.
   show_existing_frame_ = ReadBit();
-  if (show_existing_frame_)
+  if (show_existing_frame_) {
+    frame_to_show_map_idx_ = VpxReadLiteral(3);
     return true;
+  }
 
   key_ = !ReadBit();
-  altref_ = !ReadBit();
+  show_frame_ = ReadBit();
+  altref_ = !show_frame_;
   error_resilient_mode_ = ReadBit();
   if (key_) {
     if (!ValidateVp9SyncCode()) {

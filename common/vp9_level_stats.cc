@@ -39,8 +39,18 @@ void Vp9LevelStats::AddFrame(const Vp9HeaderParser& parser, int64_t time_ns) {
     start_ns_ = time_ns;
   end_ns_ = time_ns;
 
-  const int width = parser.width();
-  const int height = parser.height();
+  // Use dimensions only from newly displayed frames as the stats anchor.
+  // show_existing_frame and invisible (show_frame=0) frames must not
+  // leak a future resolution into the current picture's statistics.
+  if (!parser.show_existing_frame()) {
+    if (parser.show_frame()) {
+      current_width_ = parser.width();
+      current_height_ = parser.height();
+    }
+  }
+
+  const int width = current_width_;
+  const int height = current_height_;
   const int64_t luma_picture_size = width * height;
   const int64_t luma_picture_breadth = (width > height) ? width : height;
   if (luma_picture_size > max_luma_picture_size_)

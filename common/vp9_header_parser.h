@@ -31,6 +31,8 @@ class Vp9HeaderParser {
   Vp9HeaderParser()
       : frame_(NULL),
         frame_size_(0),
+        show_frame_(0),
+        frame_to_show_map_idx_(0),
         bit_offset_(0),
         profile_(-1),
         show_existing_frame_(0),
@@ -51,12 +53,22 @@ class Vp9HeaderParser {
         column_tiles_(0),
         frame_parallel_mode_(0) {}
 
+  int display_width() const { return display_width_; }
+  int display_height() const { return display_height_; }
+  int refresh_frame_flags() const { return refresh_frame_flags_; }
+  int row_tiles() const { return row_tiles_; }
+  int column_tiles() const { return column_tiles_; }
+  int frame_parallel_mode() const { return frame_parallel_mode_; }
+
   // Parse the VP9 uncompressed header. The return values of the remaining
   // functions are only valid on success.
   bool ParseUncompressedHeader(const uint8_t* frame, size_t length);
 
   size_t frame_size() const { return frame_size_; }
   int profile() const { return profile_; }
+  int show_existing_frame() const { return show_existing_frame_; }
+  int show_frame() const { return show_frame_; }
+  int frame_to_show_map_idx() const { return frame_to_show_map_idx_; }
   int key() const { return key_; }
   int altref() const { return altref_; }
   int error_resilient_mode() const { return error_resilient_mode_; }
@@ -64,12 +76,6 @@ class Vp9HeaderParser {
   int color_space() const { return color_space_; }
   int width() const { return width_; }
   int height() const { return height_; }
-  int display_width() const { return display_width_; }
-  int display_height() const { return display_height_; }
-  int refresh_frame_flags() const { return refresh_frame_flags_; }
-  int row_tiles() const { return row_tiles_; }
-  int column_tiles() const { return column_tiles_; }
-  int frame_parallel_mode() const { return frame_parallel_mode_; }
 
  private:
   // Set the compressed VP9 frame.
@@ -102,7 +108,9 @@ class Vp9HeaderParser {
   const uint8_t* frame_;
   size_t frame_size_;
   size_t bit_offset_;
+  int show_frame_;
   int profile_;
+  int frame_to_show_map_idx_;
   int show_existing_frame_;
   int key_;
   int altref_;

@@ -65,6 +65,8 @@ class Vp9LevelStats {
         duration_ns_(-1),
         max_luma_picture_size_(0),
         max_luma_picture_breadth_(0),
+        current_width_(0),
+        current_height_(0),
         current_luma_size_(0),
         max_luma_size_(0),
         max_luma_end_ns_(0),
@@ -160,6 +162,12 @@ class Vp9LevelStats {
 
   int64_t max_luma_picture_size_;
   int64_t max_luma_picture_breadth_;
+
+  // Visible-picture dimensions used as the stats anchor. They track the
+  // last displayed frame's coded size and are not updated by invisible or
+  // show_existing_frame-only frames.
+  int current_width_;
+  int current_height_;
 
   // This is used to calculate the maximum number of luma samples per second.
   // The first value is the luma picture size and the second value is the time
