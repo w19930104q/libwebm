@@ -32,6 +32,7 @@ typedef std::unique_ptr<mkvparser::Segment> segment_ptr_t;
 struct MetadataInfo {
   enum Type { kSubtitles, kCaptions, kDescriptions, kMetadata, kChapters } type;
   FILE* file;
+  std::string name;
 };
 
 // We use a map, indexed by track number, to collect information about
@@ -338,6 +339,7 @@ void vttdemux::BuildMap(const mkvparser::Segment* segment,
   if (segment->GetChapters()) {
     MetadataInfo info;
     info.file = NULL;
+    info.name.clear();
     info.type = MetadataInfo::kChapters;
 
     m[kChaptersKey] = info;
@@ -372,6 +374,7 @@ void vttdemux::BuildMap(const mkvparser::Segment* segment,
 
     MetadataInfo info;
     info.file = NULL;
+    info.name.clear();
 
     if (strcmp(codec_id, "D_WEBVTT/SUBTITLES") == 0) {
       info.type = MetadataInfo::kSubtitles;
@@ -468,6 +471,18 @@ bool vttdemux::OpenFiles(metadata_map_t* metadata_map, const char* filename) {
         break;
 
       default:
+        // Roll back any files already opened in this batch.
+        for (iter_t k = ii; k != i; ++k) {
+          MetadataInfo& info_k = k->second;
+          if (info_k.file != NULL) {
+            fclose(info_k.file);
+            info_k.file = NULL;
+            if (!info_k.name.empty()) {
+              remove(info_k.name.c_str());
+              info_k.name.clear();
+            }
+          }
+        }
         return false;
     }
 
@@ -493,16 +508,58 @@ bool vttdemux::OpenFiles(metadata_map_t* metadata_map, const char* filename) {
     // We have synthesized the full output filename, so attempt to
     // open the WebVTT output file.
 
+    // Remember the filename for potential cleanup on failure.
+    info.name = name;
+
     info.file = fopen(name.c_str(), "wb");
     const bool success = (info.file != NULL);
 
     if (!success) {
       printf("unable to open output file %s\n", name.c_str());
+      // Roll back: close and delete any files already opened in this batch.
+      for (iter_t k = ii; k != i; ++k) {
+        MetadataInfo& info_k = k->second;
+        if (info_k.file != NULL) {
+          fclose(info_k.file);
+          info_k.file = NULL;
+          if (!info_k.name.empty()) {
+            remove(info_k.name.c_str());
+            info_k.name.clear();
+          }
+        }
+      }
       return false;
     }
   }
 
   return true;
+}
+
+// Helper to close all files and remove them from disk.
+// Called when a write-phase failure requires discarding partial output.
+static void CloseAndRemoveFiles(libwebm::vttdemux::metadata_map_t* metadata_map) {
+  if (metadata_map == NULL)
+    return;
+
+  libwebm::vttdemux::metadata_map_t& m = *metadata_map;
+  typedef libwebm::vttdemux::metadata_map_t::iterator iter_t;
+
+  iter_t i = m.begin();
+  const iter_t j = m.end();
+
+  while (i != j) {
+    libwebm::vttdemux::metadata_map_t::value_type& v = *i++;
+    libwebm::vttdemux::MetadataInfo& info = v.second;
+
+    if (info.file != NULL) {
+      fclose(info.file);
+      info.file = NULL;
+    }
+    if (!info.name.empty()) {
+      remove(info.name.c_str());
+      info.name.clear();
+    }
+  }
 }
 
 void vttdemux::CloseFiles(metadata_map_t* metadata_map) {
@@ -533,10 +590,13 @@ void vttdemux::CloseFiles(metadata_map_t* metadata_map) {
 bool vttdemux::WriteFiles(const metadata_map_t& m, mkvparser::Segment* s) {
   // First write the WebVTT header.
 
-  InitializeFiles(m);
-
-  if (!WriteChaptersFile(m, s))
+  if (!InitializeFiles(m))
     return false;
+
+  if (!WriteChaptersFile(m, s)) {
+    CloseAndRemoveFiles(const_cast<metadata_map_t*>(&m));
+    return false;
+  }
 
   // Now iterate over the clusters, writing the WebVTT cue as we parse
   // each metadata block.
@@ -544,8 +604,10 @@ bool vttdemux::WriteFiles(const metadata_map_t& m, mkvparser::Segment* s) {
   const mkvparser::Cluster* cluster = s->GetFirst();
 
   while (cluster != NULL && !cluster->EOS()) {
-    if (!ProcessCluster(m, cluster))
+    if (!ProcessCluster(m, cluster)) {
+      CloseAndRemoveFiles(const_cast<metadata_map_t*>(&m));
       return false;
+    }
 
     cluster = s->GetNext(cluster);
   }
@@ -567,6 +629,7 @@ bool vttdemux::InitializeFiles(const metadata_map_t& m) {
 
     if (fputs("WEBVTT\n", f) < 0) {
       printf("unable to initialize output file\n");
+      CloseAndRemoveFiles(const_cast<metadata_map_t*>(&m));
       return false;
     }
   }
@@ -989,12 +1052,12 @@ int main(int argc, const char* argv[]) {
   }
 
   if (!OpenFiles(&metadata_map, filename)) {
-    CloseFiles(&metadata_map);  // nothing to flush, so not strictly necessary
+    // OpenFiles already closed handles and removed any 0-byte files.
     return EXIT_FAILURE;
   }
 
   if (!WriteFiles(metadata_map, segment_ptr.get())) {
-    CloseFiles(&metadata_map);  // might as well flush what we do have
+    // WriteFiles already cleaned up partial output via CloseAndRemoveFiles.
     return EXIT_FAILURE;
   }
 
