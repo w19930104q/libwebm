@@ -2656,49 +2656,47 @@ bool Cluster::AddMetadata(const uint8_t* data, uint64_t length,
 void Cluster::AddPayloadSize(uint64_t size) { payload_size_ += size; }
 
 bool Cluster::Finalize() {
-  return !write_last_frame_with_duration_ && Finalize(false, 0);
+  return Finalize(false, 0);
 }
 
 bool Cluster::Finalize(bool set_last_frame_duration, uint64_t duration) {
   if (!writer_ || finalized_)
     return false;
 
-  if (write_last_frame_with_duration_) {
-    // Write out held back Frames. This essentially performs a k-way merge
-    // across all tracks in the increasing order of timestamps.
-    while (!stored_frames_.empty()) {
-      Frame* frame = stored_frames_.begin()->second.front();
+  // Write out held back Frames. This essentially performs a k-way merge
+  // across all tracks in the increasing order of timestamps.
+  while (!stored_frames_.empty()) {
+    Frame* frame = stored_frames_.begin()->second.front();
 
-      // Get the next frame to write (frame with least timestamp across all
-      // tracks).
-      for (FrameMapIterator frames_iterator = ++stored_frames_.begin();
-           frames_iterator != stored_frames_.end(); ++frames_iterator) {
-        if (frames_iterator->second.front()->timestamp() < frame->timestamp()) {
-          frame = frames_iterator->second.front();
-        }
+    // Get the next frame to write (frame with least timestamp across all
+    // tracks).
+    for (FrameMapIterator frames_iterator = ++stored_frames_.begin();
+         frames_iterator != stored_frames_.end(); ++frames_iterator) {
+      if (frames_iterator->second.front()->timestamp() < frame->timestamp()) {
+        frame = frames_iterator->second.front();
       }
-
-      // Set the duration if it's the last frame for the track.
-      if (set_last_frame_duration &&
-          stored_frames_[frame->track_number()].size() == 1 &&
-          !frame->duration_set()) {
-        frame->set_duration(duration - frame->timestamp());
-        if (!frame->is_key() && !frame->reference_block_timestamp_set()) {
-          frame->set_reference_block_timestamp(
-              last_block_timestamp_[frame->track_number()]);
-        }
-      }
-
-      // Write the frame and remove it from |stored_frames_|.
-      const bool wrote_frame = DoWriteFrame(frame);
-      stored_frames_[frame->track_number()].pop_front();
-      if (stored_frames_[frame->track_number()].empty()) {
-        stored_frames_.erase(frame->track_number());
-      }
-      delete frame;
-      if (!wrote_frame)
-        return false;
     }
+
+    // Set the duration if it's the last frame for the track.
+    if (set_last_frame_duration &&
+        stored_frames_[frame->track_number()].size() == 1 &&
+        !frame->duration_set()) {
+      frame->set_duration(duration - frame->timestamp());
+      if (!frame->is_key() && !frame->reference_block_timestamp_set()) {
+        frame->set_reference_block_timestamp(
+            last_block_timestamp_[frame->track_number()]);
+      }
+    }
+
+    // Write the frame and remove it from |stored_frames_|.
+    const bool wrote_frame = DoWriteFrame(frame);
+    stored_frames_[frame->track_number()].pop_front();
+    if (stored_frames_[frame->track_number()].empty()) {
+      stored_frames_.erase(frame->track_number());
+    }
+    delete frame;
+    if (!wrote_frame)
+      return false;
   }
 
   if (size_position_ == -1)
@@ -2777,13 +2775,6 @@ bool Cluster::QueueOrWriteFrame(const Frame* const frame) {
   if (!frame || !frame->IsValid())
     return false;
 
-  // If |write_last_frame_with_duration_| is not set, then write the frame right
-  // away.
-  if (!write_last_frame_with_duration_) {
-    return DoWriteFrame(frame);
-  }
-
-  // Queue the current frame.
   uint64_t track_number = frame->track_number();
   Frame* const frame_to_store = new (std::nothrow) Frame();
   if (!frame_to_store) {
@@ -2793,7 +2784,15 @@ bool Cluster::QueueOrWriteFrame(const Frame* const frame) {
     delete frame_to_store;
     return false;
   }
-  stored_frames_[track_number].push_back(frame_to_store);
+
+  // Insert the frame in sorted order by timestamp within this track.
+  std::list<Frame*>& track_frames = stored_frames_[track_number];
+  std::list<Frame*>::iterator insert_pos = track_frames.begin();
+  while (insert_pos != track_frames.end() &&
+         (*insert_pos)->timestamp() <= frame_to_store->timestamp()) {
+    ++insert_pos;
+  }
+  track_frames.insert(insert_pos, frame_to_store);
 
   // Iterate through all queued frames in the current track except the last one
   // and write it if it is okay to do so (i.e.) no other track has an held back
@@ -3516,7 +3515,7 @@ bool Segment::AddCuePoint(uint64_t timestamp, uint64_t track) {
     return false;
 
   cue->set_time(timestamp / segment_info_.timecode_scale());
-  cue->set_block_number(cluster->blocks_added());
+  cue->set_block_number(cluster->blocks_added() + 1);
   cue->set_cluster_pos(cluster->position_for_cues());
   cue->set_track(track);
   if (!cues_.AddCue(cue)) {
@@ -3620,10 +3619,6 @@ bool Segment::AddGenericFrame(const Frame* frame) {
   if (!CheckHeaderInfo())
     return false;
 
-  // Check for non-monotonically increasing timestamps.
-  if (frame->timestamp() < last_timestamp_)
-    return false;
-
   // Check if the track number is valid.
   if (!tracks_.GetTrackByNumber(frame->track_number()))
     return false;
@@ -3703,8 +3698,12 @@ bool Segment::AddGenericFrame(const Frame* frame) {
     }
   }
 
-  last_timestamp_ = frame->timestamp();
-  last_track_timestamp_[frame->track_number() - 1] = frame->timestamp();
+  if (frame->timestamp() > last_timestamp_) {
+    last_timestamp_ = frame->timestamp();
+  }
+  if (frame->timestamp() > last_track_timestamp_[frame->track_number() - 1]) {
+    last_track_timestamp_[frame->track_number() - 1] = frame->timestamp();
+  }
   last_block_duration_ = frame->duration();
   track_frames_written_[frame->track_number() - 1]++;
 
@@ -4184,7 +4183,14 @@ bool Segment::QueueFrame(Frame* frame) {
     frames_capacity_ = new_capacity;
   }
 
-  frames_[frames_size_++] = frame;
+  // Insert the frame in sorted order by timestamp.
+  int32_t insert_idx = frames_size_;
+  while (insert_idx > 0 && frames_[insert_idx - 1]->timestamp() > frame->timestamp()) {
+    frames_[insert_idx] = frames_[insert_idx - 1];
+    --insert_idx;
+  }
+  frames_[insert_idx] = frame;
+  ++frames_size_;
 
   return true;
 }
